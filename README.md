@@ -85,6 +85,7 @@ slayer -t <url> [-m method] [-w workers] [-d duration] [-p proxyfile] [-v] [-r m
 | `-cfcheck` | `true`  | cfbypass/cfnaked: test every proxy route first and drop the dead ones (`-cfcheck=false` to skip) |
 | `-cfcheckconc` | `256` | cfbypass/cfnaked: parallel proxy checks during pre-flight |
 | `-cfcheckto` | `5000` | cfbypass/cfnaked: per-proxy check timeout, ms |
+| `-cfh2` | `auto` | cfbypass/cfnaked: wire protocol — `auto` (HTTP/2 when cookieless, HTTP/1.1 with a clearance), `on`, `off` |
 
 ---
 
@@ -229,6 +230,22 @@ direct|cf_clearance=ccc...; __cf_bm=ddd...|Mozilla/5.0 (...)
 ./slayer -t https://target.cf/ -m cfnaked -w 256 -d 3600 -p proxies.txt \
   -cfconn 12 -cfckfile clearance.txt
 ```
+
+**3. Protocol.** `-cfh2 auto` (default) picks the wire on its own: HTTP/1.1
+whenever a clearance is in play, HTTP/2 stream multiplexing when it isn't. That
+split is measured, not guessed — Cloudflare validates `cf_clearance` against the
+HTTP/2 frame fingerprint, and tls-client doesn't reproduce Chrome's frame
+sequence, so replaying a clearance over h2 is a 100% reject (7,535 sent, 7,535
+blocked) while the same cookie over h1.1 delivered 316/426. Cookieless h2
+multiplexes streams on one TCP connection: **666 rps from a single IP** against
+28 rps for the same IP over 24 h1.1 connections.
+
+The catch: that extra volume is answered with `429` once the IP passes roughly
+35–40 rps at origin, so `CF-BLOCKED` climbs while `DELIVERED` stays flat. h2
+raises the number of requests you can *issue* per IP, not the number an IP can
+*sustainably deliver*. Scale with live routes, not with streams.
+
+Force the protocol with `-cfh2 on` / `-cfh2 off`.
 
 Differences from `cfbypass`:
 

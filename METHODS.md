@@ -282,15 +282,25 @@ most often:
 | `rapidreset` | `-w` | `-rr`, `-x`, `-cb` | `-w` = parallel h2 connections, not requests |
 | `wsflood` | `-w` | `-r` | `-w` = concurrent sockets |
 | `cfbypass` | `-cfconn` | `-w`, `-cw`, `-cftls`, `-cfpost` | `-w` should be ≥ routes × `-cfconn` × 2 |
-| `cfnaked` | `-cfconn` | `-w`, `-cftls`, `-cfckfile` | same sizing as `cfbypass` |
+| `cfnaked` | `-cfconn` | `-w`, `-cftls`, `-cfckfile`, `-cfh2` | same sizing as `cfbypass`; cookieless runs h2 multiplex, so `-w` buys real parallelism |
 
 Sizing rules of thumb:
 
 * **Direct, one exit IP:** `-cfconn 16 -w 32` is the sweet spot for the CF
   methods. Above ~700 rps on a single IP, Cloudflare starts escalating.
+* **Singular IP ceiling:** the origin will not take more than roughly 35–40
+  requests per second per client IP, whatever the protocol. Over h1.1 you feel
+  it as latency; over h2 (cookieless `cfnaked`) you feel it as `429` and
+  `CF-BLOCKED` while `SENT` keeps climbing. Going past it means more IPs, not
+  more streams.
+* **HTTP/2 is only for cookieless.** `cfnaked -cfh2 auto` forces h1.1 the moment
+  a clearance is supplied, because `cf_clearance` is validated against the
+  h2 frame fingerprint and tls-client isn't frame-identical to Chrome. Forcing
+  `-cfh2 on` with a clearance produced 7,535 blocked out of 7,535.
 * **With proxies:** power comes from the number of routes, not from `-cfconn`.
   `-w 256 -cfconn 12` over 13 k proxies is a sane shape; each route gets its own
-  solved (or supplied) clearance and its own edge pin.
+  solved (or supplied) clearance and its own edge pin. With cookieless h2, size
+  `-w` above the route count — workers are streams, not sockets.
 * **`-r`** is a per-worker millisecond delay. Use it when you want a steadier
   request rate rather than a burst: `-r 20` on 100 workers ≈ 5 k rps ceiling.
 
@@ -305,7 +315,7 @@ Sizing rules of thumb:
 | `CONFIRMED` | the response was 2xx |
 | `NON-2XX` | it replied, but not 2xx (404/405/429…), **including `CF-BLOCKED` 403s** |
 | `ERRORS` | transport-level failure: dead proxy, timeout, TLS reject, failed handshake |
-| `CF-BLOCKED` | Cloudflare refused with `403` / `cf-mitigated` — the shield, not origin |
+| `CF-BLOCKED` | Cloudflare refused with `403` / `429` / `cf-mitigated` — the shield, not origin |
 | `H2 CONNS` | HTTP/2 connections currently open (rapidreset) |
 | `AVG RPS` | SENT ÷ duration |
 

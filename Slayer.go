@@ -1951,6 +1951,15 @@ var (
 	cfCheckConc    = 256
 	cfCheckTimeout = 5 * time.Second
 
+	// HTTP/2 stream multiplexing. "auto" keeps h1.1 whenever a cf_clearance
+	// is in play: Cloudflare validates that cookie against the HTTP/2 frame
+	// fingerprint, and tls-client's frame layout is not Chrome-identical, so
+	// clearance + h2 comes back 403 every time. Without a clearance the same
+	// h2 client sails through the WAF and multiplexes ~250 streams per TCP
+	// connection, which is the only way to lift per-IP request volume.
+	cfH2Mode = "auto"
+	cfUseH2  bool
+
 	cfMu       sync.Mutex
 	cfSolMap   = map[string]*cfSolution{}
 	cfSem      = make(chan struct{}, cfSolverConcurrency)
@@ -2011,7 +2020,6 @@ func (c *cfRouteClient) set(cl tlsclient.HttpClient, ip string) {
 func cfNewClient(proxy, edgeIP string, jar *cookiejar.Jar) (tlsclient.HttpClient, error) {
 	opts := []tlsclient.HttpClientOption{
 		tlsclient.WithClientProfile(cfProfile),
-		tlsclient.WithForceHttp1(),
 		tlsclient.WithInsecureSkipVerify(),
 		tlsclient.WithDisableHttp3(),
 		tlsclient.WithTimeoutSeconds(10),
@@ -2021,6 +2029,10 @@ func cfNewClient(proxy, edgeIP string, jar *cookiejar.Jar) (tlsclient.HttpClient
 			MaxIdleConnsPerHost: cfConnsPerRoute,
 			MaxIdleConns:        cfConnsPerRoute,
 		}),
+	}
+	if !cfUseH2 {
+		// h1.1 is required while a clearance is replayed; see cfH2Mode.
+		opts = append(opts, tlsclient.WithForceHttp1())
 	}
 	if proxy != "" {
 		opts = append(opts, tlsclient.WithProxyUrl(proxy))
@@ -2371,6 +2383,27 @@ func cfOrigin(targetURL string) string {
 // conns/route it's ~72% at ~13 delivered req/s. Beyond that Cloudflare starts
 // refusing the clearance, so a small cap per route beats a wide one — power
 // comes from the number of routes, not from hammering a single exit IP.
+// resolveCFH2 decides the wire protocol for the CF methods before the client
+// pool is built. Replaying a clearance forces HTTP/1.1 unless the operator
+// insists otherwise: Cloudflare ties cf_clearance to the HTTP/2 frame
+// fingerprint, and tls-client does not reproduce Chrome's frame sequence, so
+// h2 + clearance is a guaranteed 403 (measured: 8075/8075 rejected, same
+// clearance and same exit IP delivered 82/82 over h1.1).
+func resolveCFH2(hasClearance bool) {
+	switch cfH2Mode {
+	case "on", "1", "true", "yes", "h2":
+		cfUseH2 = true
+	case "off", "0", "false", "no", "h1":
+		cfUseH2 = false
+	default: // auto
+		cfUseH2 = !hasClearance
+	}
+	if cfUseH2 && hasClearance {
+		fmt.Fprintf(os.Stderr, "  \033[33m!\033[0m -cfh2 on with a clearance: Cloudflare usually rejects h2 here (403)\n")
+	}
+}
+
+// buildCFPool creates one Chrome-fingerprinted client per proxy route.
 func buildCFPool(routes []string) {
 	cfPool = cfPool[:0]
 	if len(routes) == 0 {
@@ -2941,6 +2974,7 @@ func main() {
 	cfCheckF := flag.Bool("cfcheck", true, "cfbypass/cfnaked: test every proxy route and drop the dead ones before the run (disable: -cfcheck=false)")
 	cfCheckConcF := flag.Int("cfcheckconc", 256, "cfbypass/cfnaked: parallel proxy checks during pre-flight")
 	cfCheckTOF := flag.Int("cfcheckto", 5000, "cfbypass/cfnaked: per-proxy check timeout in ms")
+	cfH2F := flag.String("cfh2", "auto", "cfbypass/cfnaked: wire protocol — auto (h2 only when no clearance), on, off")
 	cfCkF := flag.String("cfck", "", "cfnaked: cf_clearance cookie string copied from your browser (a full Cookie header also works)")
 	cfCkFileF := flag.String("cfckfile", "", "cfnaked: clearance file — 'cookie=...'/'ua=...' lines, or 'proxy|cookie|ua' per route")
 	cfUAF := flag.String("cfua", "", "cfnaked: User-Agent of the browser the clearance came from (default: Chrome/154 on Linux)")
@@ -2954,6 +2988,7 @@ func main() {
 	cfPostPct = *cfPostF
 	cfCheckOn = *cfCheckF
 	cfCheckConc = *cfCheckConcF
+	cfH2Mode = strings.ToLower(strings.TrimSpace(*cfH2F))
 	if *cfCheckTOF > 0 {
 		cfCheckTimeout = time.Duration(*cfCheckTOF) * time.Millisecond
 	}
@@ -3202,6 +3237,7 @@ func main() {
 		}
 		// Build the Chrome-fingerprinted clients (uTLS) first, then pre-solve
 		// Cloudflare challenges so the run starts hot.
+		resolveCFH2(true)
 		buildCFPool(routes)
 		if cfCheckOn && !cfPruneRoutes(targetURL) {
 			os.Exit(1)
@@ -3240,16 +3276,22 @@ func main() {
 		if cfTLSAuto {
 			cfProfile = profileForUA(cfNakedUA)
 		}
+		hasCK := (cfNakedGlobal != nil && cfNakedGlobal.cookie != "") || len(cfNakedPer) > 0
+		resolveCFH2(hasCK)
 		buildCFPool(routes)
 		if cfCheckOn && !cfPruneRoutes(targetURL) {
 			os.Exit(1)
 		}
-		if cfNakedGlobal.cookie == "" && len(cfNakedPer) == 0 {
-			fmt.Printf(" %s✓%s cfnaked: cookieless, %s%d%s route(s), UA %s\n",
-				green, reset, bold, len(cfPool), reset, cfNakedUA)
+		wire := "HTTP/1.1"
+		if cfUseH2 {
+			wire = "HTTP/2 multiplex"
+		}
+		if !hasCK {
+			fmt.Printf(" %s✓%s cfnaked: cookieless, %s%d%s route(s), %s, UA %s\n",
+				green, reset, bold, len(cfPool), reset, wire, cfNakedUA)
 		} else {
-			fmt.Printf(" %s✓%s cfnaked: clearance replay, %s%d%s route(s), %d per-route cookie(s), UA %s\n",
-				green, reset, bold, len(cfPool), reset, len(cfNakedPer), cfNakedUA)
+			fmt.Printf(" %s✓%s cfnaked: clearance replay, %s%d%s route(s), %d per-route cookie(s), %s, UA %s\n",
+				green, reset, bold, len(cfPool), reset, len(cfNakedPer), wire, cfNakedUA)
 		}
 	}
 
