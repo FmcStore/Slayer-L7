@@ -1,0 +1,24 @@
+# built binaries
+slayer
+slayer-classic
+slayer-classic-arm64
+slayer-new
+*.exe
+*.bin
+
+# proxy lists / local data (never publish these)
+data.txt
+p.txt
+p.js
+po.txt
+pr.txt
+px.txt
+proxy.txt
+socks5.txt
+
+# logs
+*.log
+nohup.out
+
+# editor / os noise
+.DS_Store
