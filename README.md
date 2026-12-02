@@ -82,6 +82,9 @@ slayer -t <url> [-m method] [-w workers] [-d duration] [-p proxyfile] [-v] [-r m
 | `-cfck` | *(none)*    | cfnaked: `cf_clearance` cookie string (or a full `Cookie:` header) copied from your browser |
 | `-cfckfile` | *(none)* | cfnaked: clearance file — `cookie=` / `ua=` lines, or `proxy\|cookie\|ua` per route |
 | `-cfua` | *(none)*    | cfnaked: User-Agent of the browser the clearance came from (default Chrome/154 on Linux) |
+| `-cfcheck` | `true`  | cfbypass/cfnaked: test every proxy route first and drop the dead ones (`-cfcheck=false` to skip) |
+| `-cfcheckconc` | `256` | cfbypass/cfnaked: parallel proxy checks during pre-flight |
+| `-cfcheckto` | `5000` | cfbypass/cfnaked: per-proxy check timeout, ms |
 
 ---
 
